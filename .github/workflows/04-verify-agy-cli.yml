@@ -1,0 +1,196 @@
+# ==============================================================================
+# 04-verify-agy-cli.yml — Manual Smoke Verification of Antigravity CLI (`agy`)
+# Tests headless `agy -p` inside `opensusi-eda:v0.5.0` under:
+#   1. AI Studio (`GEMINI_API_KEY` + inline `--settings '{"modelProvider":"gemini"}'`)
+#   2. GCP Enterprise / ADC (Keyless — WIF on ubuntu-24.04 OR GCE Native ADC on VPC Runner)
+#   3. `agy --sandbox` guardrail mode (both inside job container and via host `docker run`)
+# ==============================================================================
+name: "Maintainer: Verify agy CLI"
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/04-verify-agy-cli.yml"
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Antigravity model ID"
+        required: false
+        default: "gemini-4-neon"
+      test_adc:
+        description: "Also probe GCP ADC auth (WIF or GCE Native ADC, no GEMINI_API_KEY)"
+        type: boolean
+        default: true
+      test_sandbox:
+        description: "Verify agy --sandbox guardrail mode (including Stage 0 Docker wrapper)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify-agy-cli:
+    runs-on: ${{ vars.DESIGN_AGENT_RUNNER || 'ubuntu-24.04' }}
+    container:
+      image: ghcr.io/opensusi/opensusi-eda:v0.5.0
+      options: --add-host=metadata.google.internal:169.254.169.254
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Print Container & agy CLI Versions
+        run: |
+          cat /etc/opensusi-eda-versions.json
+          agy --version
+          agy --help || true
+
+      - name: Test 1 — agy CLI Headless with GEMINI_API_KEY
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL: ${{ inputs.model || 'gemini-4-neon' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GEMINI_API_KEY}" ]]; then
+            echo "SKIP: GEMINI_API_KEY not set"
+            exit 0
+          fi
+          echo "=== Running agy -p (AI Studio GEMINI_API_KEY, model=${MODEL}) ==="
+          agy -p "Read designs/spi_tx4/reports/summary.json and run 'yosys -V' and 'klayout -v'. Reply in 3 concise lines summarizing spi_tx4 overall_status, stdcell_count, est_fmax_mhz, and tool versions. Do not edit any files." \
+            --model "${MODEL}" \
+            --settings '{"modelProvider":"gemini"}' \
+            --dangerously-skip-permissions \
+            --output-format stream-json \
+            --print-timeout 3m \
+            | tee /tmp/agy_apikey_test.jsonl
+          echo "=== Test 1 Completed ==="
+
+      - name: Authenticate to Google Cloud (WIF / ADC — skipped when using GCE Native ADC)
+        if: (github.event_name == 'pull_request' || inputs.test_adc) && vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Test 2 — agy CLI Headless with GCP Enterprise / ADC (Keyless WIF or GCE Native)
+        if: >-
+          (github.event_name == 'pull_request' || inputs.test_adc) &&
+          vars.GCP_PROJECT_ID != '' &&
+          (vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' || (vars.DESIGN_AGENT_RUNNER != '' && vars.DESIGN_AGENT_RUNNER != 'ubuntu-24.04'))
+        env:
+          AGY_ADC_AUTH: "true"
+          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_QUOTA_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_LOCATION: global
+          GCE_METADATA_HOST: "169.254.169.254"
+          MODEL: ${{ inputs.model || 'gemini-4-neon' }}
+        run: |
+          set -euo pipefail
+          echo "=== Probing agy -p with GCP ADC (AGY_ADC_AUTH=true, project=${GOOGLE_CLOUD_PROJECT}) ==="
+          echo "GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS:-<gce-native-adc>}"
+          agy models || true
+          agy -p "Reply with exactly: AGY_ADC_OK" \
+            --model "${MODEL}" \
+            --dangerously-skip-permissions \
+            --output-format json \
+            --print-timeout 2m
+          echo "=== Test 2 Completed ==="
+
+      - name: Test 3 — agy --sandbox Guardrail Verification inside Job Container
+        if: >-
+          (github.event_name == 'pull_request' || inputs.test_sandbox) &&
+          vars.GCP_PROJECT_ID != '' &&
+          (vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' || (vars.DESIGN_AGENT_RUNNER != '' && vars.DESIGN_AGENT_RUNNER != 'ubuntu-24.04'))
+        continue-on-error: true
+        env:
+          AGY_ADC_AUTH: "true"
+          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_QUOTA_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_LOCATION: global
+          GCE_METADATA_HOST: "169.254.169.254"
+          MODEL: ${{ inputs.model || 'gemini-4-neon' }}
+        run: |
+          set -euo pipefail
+          echo "=== Probing agy -p --sandbox (job container, model=${MODEL}) ==="
+          RC=0
+          agy -p "Run 'yosys -V' via shell tool and reply with exactly: AGY_SANDBOX_OK followed by the yosys version on one line. Do not edit any files." \
+            --model "${MODEL}" \
+            --sandbox \
+            --dangerously-skip-permissions \
+            --output-format stream-json \
+            --print-timeout 2m \
+            | tee /tmp/agy_sandbox_test.jsonl || RC=$?
+          echo "=== Test 3 Exit Code: ${RC} ==="
+          {
+            echo "### agy --sandbox Verification (Job Container)"
+            echo "- Model: \`${MODEL}\`"
+            echo "- Exit Code: \`${RC}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${RC}"
+
+  verify-agy-docker-sandbox:
+    runs-on: ${{ vars.DESIGN_AGENT_RUNNER || 'ubuntu-24.04' }}
+    if: >-
+      (github.event_name == 'pull_request' || inputs.test_sandbox) &&
+      vars.GCP_PROJECT_ID != '' &&
+      (vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' || (vars.DESIGN_AGENT_RUNNER != '' && vars.DESIGN_AGENT_RUNNER != 'ubuntu-24.04'))
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (WIF — skipped on GCE Native ADC)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Test 4 — Stage 0 Docker Wrapper (`run_agy_cli.py --auth-mode adc --sandbox`)
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GCP_REGION: ${{ vars.GCP_REGION || 'asia-northeast1' }}
+          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_QUOTA_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GOOGLE_CLOUD_LOCATION: global
+          EDA_IMAGE: ${{ vars.AGY_EDA_CONTAINER_IMAGE || vars.EDA_CONTAINER_IMAGE || 'ghcr.io/opensusi/opensusi-eda:v0.5.0' }}
+          MODEL: ${{ inputs.model || 'gemini-4-neon' }}
+        run: |
+          set -euo pipefail
+          if ! docker image inspect "${EDA_IMAGE}" >/dev/null 2>&1; then
+            if [[ "${EDA_IMAGE}" == *pkg.dev/* ]]; then
+              gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+            elif [[ "${EDA_IMAGE}" == ghcr.io/* ]]; then
+              echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin || true
+            fi
+            docker pull "${EDA_IMAGE}"
+          fi
+          RC=0
+          python3 platform/scripts/run_agy_cli.py \
+            --project designs/spi_tx4 \
+            --docker-image "${EDA_IMAGE}" \
+            --auth-mode adc \
+            --model "${MODEL}" \
+            --print-timeout 2m \
+            --max-trials 1 \
+            --timeout-sec 180 \
+            --sandbox \
+            --instruction "Run 'yosys -V' and reply with AGY_DOCKER_SANDBOX_OK and the yosys version. Do not edit any files." || RC=$?
+          echo "=== Test 4 (Stage 0 Docker Wrapper + --sandbox) Exit Code: ${RC} ==="
+          {
+            echo "### Stage 0 Docker Wrapper + agy --sandbox Verification"
+            echo "- Image: \`${EDA_IMAGE}\`"
+            echo "- Model: \`${MODEL}\`"
+            echo "- Exit Code: \`${RC}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${RC}"

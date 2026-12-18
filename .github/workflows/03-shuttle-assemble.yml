@@ -1,0 +1,244 @@
+# ==============================================================================
+# 03-shuttle-assemble.yml — Container-Native 8x8 MPW Shuttle GDSII Assembly
+# ==============================================================================
+name: "4. 8x8 Shuttle GDSII Assembly"
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "designs/**"
+      - "shuttle/allocation.yaml"
+      - "shuttle/shuttle.yaml"
+      - "shuttle/map.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: read
+  id-token: write
+
+concurrency:
+  group: shuttle-assemble
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  assemble-shuttle:
+    runs-on: ${{ vars.EDA_RUNNER || 'ubuntu-24.04' }}
+    container:
+      image: ghcr.io/opensusi/opensusi-eda:v0.5.0
+      options: --add-host=metadata.google.internal:169.254.169.254
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout main (with TR-1um PDK submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Validate All Active Shuttle Designs
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "platform/scripts")
+          from config_loader import load_shuttle
+          from shuttle_slots import collect_merged_slots, get_max_user_tiles, is_dry_run, resolve_tile_slots
+
+          root = Path(".")
+          shuttle = load_shuttle(root)
+          all_slots = collect_merged_slots(root)
+          placed, superseded = resolve_tile_slots(
+              all_slots,
+              max_user_tiles=get_max_user_tiles(shuttle),
+              dry_run=is_dry_run(shuttle),
+          )
+          pids = [s["project_id"] for s in placed]
+          print(f"Active shuttle designs (dry_run={is_dry_run(shuttle)}, placed={len(placed)}, superseded={len(superseded)}): {pids}")
+          for pid in pids:
+              subprocess.check_call(["python3", "platform/scripts/validate.py", "--project", f"designs/{pid}", "--stage", "pre"])
+          PY
+
+      - name: Authenticate to Google Cloud (optional GCS cache & archive)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Stage or Rebuild Active Shuttle Designs (Custom GDSII, Bundle, or RTL)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, "platform/scripts")
+          from config_loader import load_design_and_pdk, load_shuttle
+          from shuttle_slots import collect_merged_slots, get_max_user_tiles, is_dry_run, resolve_tile_slots
+
+          root = Path(".")
+          shuttle = load_shuttle(root)
+          all_slots = collect_merged_slots(root)
+          placed, _ = resolve_tile_slots(
+              all_slots,
+              max_user_tiles=get_max_user_tiles(shuttle),
+              dry_run=is_dry_run(shuttle),
+          )
+          for slot in placed:
+              pid = slot["project_id"]
+              design, _, pdir = load_design_and_pdk(f"designs/{pid}", root)
+              mdp_file = design.get("signoff", {}).get("mdp", {}).get("file", f"IP62_{pid}.gds")
+              local_mdp = root / "output" / pid / "gds" / mdp_file
+              if local_mdp.is_file():
+                  continue
+              sub_p = pdir / "submission.json"
+              sub = json.loads(sub_p.read_text(encoding="utf-8")) if sub_p.is_file() else {}
+              mode = sub.get("submission_mode")
+              if mode == "custom_url":
+                  print(f"Staging Custom GDSII (Method 1) for designs/{pid}...")
+                  subprocess.check_call(["python3", "platform/scripts/verify_custom_gds.py", "--project", f"designs/{pid}"])
+                  continue
+              if mode == "prebuilt_bundle":
+                  print(f"Staging Pattern B pre-built bundle for designs/{pid}...")
+                  subprocess.check_call(["python3", "platform/scripts/verify_bundle.py", "--project", f"designs/{pid}"])
+                  continue
+              gcs_uri = (sub.get("gcs_uri") or "").rstrip("/")
+              fetched = False
+              if gcs_uri.startswith("gs://") and not gcs_uri.endswith("/local"):
+                  local_mdp.parent.mkdir(parents=True, exist_ok=True)
+                  rc = subprocess.run(["gcloud", "storage", "cp", f"{gcs_uri}/gds/{mdp_file}", str(local_mdp)]).returncode
+                  fetched = (rc == 0 and local_mdp.is_file())
+                  top_cell = design.get("design", {}).get("top_cell", f"tr_1um_{pid}")
+                  local_draw = root / "output" / pid / "gds" / f"{top_cell}.gds"
+                  if fetched and not local_draw.is_file():
+                      subprocess.run(["gcloud", "storage", "cp", f"{gcs_uri}/gds/{top_cell}.gds", str(local_draw)])
+              if not fetched:
+                  print(f"Rebuilding merged RTL project designs/{pid} for shuttle assembly...")
+                  subprocess.check_call(["bash", "platform/flow/run_all.sh", "--project", f"designs/{pid}"])
+          PY
+
+      - name: Run 8x8 KLayout Shuttle Assembly
+        run: |
+          set -euo pipefail
+          klayout -b -r platform/scripts/assemble_shuttle.py
+
+      - name: Collect Per-Chip GDSII Assets for Release
+        run: |
+          python3 - <<'PY'
+          import shutil, sys
+          from pathlib import Path
+          sys.path.insert(0, "platform/scripts")
+          from config_loader import load_design_and_pdk, load_shuttle
+          from shuttle_slots import collect_merged_slots, get_max_user_tiles, is_dry_run, resolve_tile_slots
+
+          root = Path(".")
+          shuttle = load_shuttle(root)
+          placed, _ = resolve_tile_slots(
+              collect_merged_slots(root),
+              max_user_tiles=get_max_user_tiles(shuttle),
+              dry_run=is_dry_run(shuttle),
+          )
+          chips_dir = root / "output/shuttle/chips"
+          chips_dir.mkdir(parents=True, exist_ok=True)
+          count = 0
+          for slot in placed:
+              pid = slot["project_id"]
+              design, _, _ = load_design_and_pdk(f"designs/{pid}", root)
+              top_cell = design.get("design", {}).get("top_cell", f"tr_1um_{pid}")
+              mdp_file = design.get("signoff", {}).get("mdp", {}).get("file", f"IP62_{pid}.gds")
+              for fname in (f"{top_cell}.gds", mdp_file):
+                  src = root / "output" / pid / "gds" / fname
+                  if src.is_file():
+                      shutil.copy2(src, chips_dir / fname)
+                      count += 1
+          print(f"Collected {count} per-chip GDSII asset(s) into {chips_dir}")
+          PY
+
+      - name: Archive Shuttle Outputs to GCS (optional, main only)
+        if: github.ref == 'refs/heads/main' && (vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' || (vars.EDA_RUNNER != '' && vars.EDA_RUNNER != 'ubuntu-24.04')) && vars.GCS_SUBMISSIONS_BUCKET != ''
+        continue-on-error: true
+        env:
+          GCS_SUBMISSIONS_BUCKET: ${{ vars.GCS_SUBMISSIONS_BUCKET }}
+        run: |
+          set -euo pipefail
+          SHUTTLE_ID="$(python3 -c 'import sys; sys.path.insert(0,"platform/scripts"); from config_loader import load_shuttle; print((load_shuttle().get("shuttle") or {}).get("id", "tr1um-mpw-2027"))')"
+          GCS_OUT="${GCS_SUBMISSIONS_BUCKET%/}/${SHUTTLE_ID}/shuttle/${GITHUB_SHA}"
+          gcloud storage cp shuttle/manifest.json "${GCS_OUT}/shuttle/manifest.json"
+          gcloud storage cp USERS.md "${GCS_OUT}/USERS.md"
+          gcloud storage cp USERS.svg "${GCS_OUT}/USERS.svg"
+          gcloud storage cp output/shuttle/ALL_GDSII_MDP.gds "${GCS_OUT}/output/shuttle/ALL_GDSII_MDP.gds"
+
+      - name: Upload Assembled Shuttle GDSII Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shuttle-all-gdsii-mdp
+          path: output/shuttle/ALL_GDSII_MDP.gds
+          if-no-files-found: error
+
+      - name: Upload Per-Chip GDSII Assets Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shuttle-chip-gds
+          path: output/shuttle/chips/*.gds
+          if-no-files-found: ignore
+
+      - name: Commit Updated 8x8 Shuttle Views
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          git config user.name "opensusi-bot"
+          git config user.email "bot@opensusi.org"
+          git add shuttle/manifest.json USERS.md USERS.svg
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(shuttle): update 8x8 layout views [skip ci]"
+            if ! git push origin HEAD:main; then
+              echo "Direct push to protected main declined; publishing updated views to branch shuttle/views"
+              git push --force origin HEAD:refs/heads/shuttle/views
+            fi
+          fi
+
+  publish-release:
+    runs-on: ${{ vars.EDA_RUNNER || 'ubuntu-24.04' }}
+    needs: assemble-shuttle
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Download Assembled Shuttle GDSII
+        uses: actions/download-artifact@v4
+        with:
+          name: shuttle-all-gdsii-mdp
+          path: output/shuttle
+
+      - name: Download Per-Chip GDSII Assets
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: shuttle-chip-gds
+          path: output/shuttle/chips
+
+      - name: Publish aggregate-current GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSETS=(output/shuttle/ALL_GDSII_MDP.gds)
+          shopt -s nullglob
+          for f in output/shuttle/chips/*.gds; do
+            ASSETS+=("$f")
+          done
+          echo "Publishing ${#ASSETS[@]} GDSII asset(s) to aggregate-current..."
+          if gh release view aggregate-current --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload aggregate-current "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create aggregate-current "${ASSETS[@]}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target main --title "Current Aggregate GDS (8x8 TR-1um)" \
+              --notes "Automatically assembled 8x8 TR-1um MPW shuttle GDSII and per-chip Drawing/IP62 GDSII assets." --latest
+          fi

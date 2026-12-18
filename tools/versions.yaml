@@ -1,0 +1,59 @@
+# ==============================================================================
+# OpenSUSI OpenSUSI_AI_MPW_TR2027_TEST — Pinned Tool & Container Versions
+# Single Source of Truth paired with .agents/skills/<tool>/SKILL.md
+# ==============================================================================
+schema_version: 1
+
+container:
+  repository: "ghcr.io/opensusi/opensusi-eda"
+  artifact_registry: "asia-northeast1-docker.pkg.dev/opensusi-eda-2026/eda/opensusi-eda"
+  tag: "v0.5.0"
+  digest: "sha256:77785cd86d9761b3cccd3c14daf8dc0c7a8d4e3a6d0156939f0820a31f82f7af"
+  platform: "linux/amd64"
+
+ai:
+  harness: "agy-cli"
+  default_auth_mode: "adc"
+  agent_id: "antigravity-preview-09-2026"
+  antigravity_model: "gemini-4-neon"
+  max_total_tokens: 2000000
+  command_timeout: "10m"
+  print_timeout: "25m"
+  # Stage 0 (AI_trials) inner retry & per-run timeout limits split by shuttle.dry_run
+  # (Outer per-day JST quota is enforced by OpenSUSI_MPW_Portal: DryRun 3/day & 10 total; Prod 10/day)
+  stage0_limits:
+    dry_run:
+      max_trials: 3
+      print_timeout: "12m"
+      watchdog_sec: 900
+    production:
+      max_trials: 8
+      print_timeout: "25m"
+      watchdog_sec: 1800
+
+eda_tools:
+  iverilog: "12.0"
+  yosys: "0.68"
+  openroad: "v2.0"
+  klayout: "0.30.13"
+  ngspice: "45.2"
+  xls: "v0.0.0-11466-gcce2140a2"
+  gemini_api_cli: "v0.5.0"
+  agy_cli: "1.5.32"
+
+pdk:
+  name: "tr1um"
+  repo: "https://github.com/OpenSUSI/TR-1um.git"
+  branch: "main"
+  tag: "v2.2701.0"
+  commit: "8b6256e69ba39d26ac042ab1aa810c9955b7ce84"
+  profile: "platform/pdk/profiles/tr1um.yaml"
+
+skills:
+  iverilog: ".agents/skills/iverilog/SKILL.md"
+  yosys: ".agents/skills/yosys/SKILL.md"
+  openroad: ".agents/skills/openroad/SKILL.md"
+  klayout: ".agents/skills/klayout/SKILL.md"
+  pdk_tr1um: ".agents/skills/pdk-tr1um/SKILL.md"
+  shuttle_signoff: ".agents/skills/shuttle-signoff/SKILL.md"
+  xls: ".agents/skills/xls/SKILL.md"

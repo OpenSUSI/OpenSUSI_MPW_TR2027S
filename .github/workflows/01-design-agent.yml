@@ -1,0 +1,166 @@
+# ==============================================================================
+# 01-design-agent.yml — AI_trials (Stage 0) + Clean-Room ASIC Flow (Stage 1..5)
+# OpenSUSI/OpenSUSI_MPW_TR2027
+#
+# Separates AI design exploration from deterministic, non-AI re-verification:
+#   Stage 0: AI_trials     (_stage-0-ai-trials.yml)    — AI agent design loop
+#   Stage 1: RTL_sim       (_stage-1-rtl-sim.yml)      — Pre-Validate & RTL Sim
+#   Stage 2: Mapping       (_stage-2-mapping.yml)      — Yosys Mapping & GL Sim
+#   Stage 3: PnR           (_stage-3-pnr.yml)          — Floorplan & OpenROAD Route
+#   Stage 4: GDSII         (_stage-4-gdsii.yml)        — KLayout GDSII & SPICE
+#   Stage 5: Verification  (_stage-5-verification.yml) — DRC/LVS/IP62/STA & Report
+# ==============================================================================
+name: "1. AI Chip Design"
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: "Target project ID under designs/ (e.g. spi_tx4)"
+        required: true
+        type: string
+      branch:
+        description: "Optional existing branch to checkout (empty = stay on current ref)"
+        required: false
+        default: ""
+        type: string
+      instruction:
+        description: "Instruction for the Antigravity agent"
+        required: false
+        default: "Verify the target project reports/summary.json and confirm all 10 sign-off gates pass without unnecessary edits."
+        type: string
+      auth_mode:
+        description: "Authentication / execution mode"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - adc
+          - api_key
+          - self_hosted
+      model:
+        description: "Optional model override (empty = tools/versions.yaml)"
+        required: false
+        default: ""
+        type: string
+      sandbox:
+        description: "Enable agy --sandbox inside container"
+        required: false
+        default: false
+        type: boolean
+      push_changes:
+        description: "Commit and push changes back to target branch (false for smoke tests)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  packages: read
+  id-token: write
+
+concurrency:
+  group: design-agent-${{ github.event.issue.number || inputs.project_id || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  stage-0-ai-trials:
+    name: "0. AI_trials"
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'chip-design')) ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'approved' && contains(github.event.issue.labels.*.name, 'chip-design')) ||
+      (github.event_name == 'issue_comment' && (startsWith(github.event.comment.body, '/agy') || startsWith(github.event.comment.body, '/gemini')))
+    uses: ./.github/workflows/_stage-0-ai-trials.yml
+    with:
+      dispatch_project_id: ${{ inputs.project_id || '' }}
+      dispatch_branch: ${{ inputs.branch || '' }}
+      dispatch_instruction: ${{ inputs.instruction || '' }}
+      dispatch_auth_mode: ${{ inputs.auth_mode || '' }}
+      dispatch_model: ${{ inputs.model || '' }}
+      dispatch_sandbox: ${{ inputs.sandbox == true }}
+      dispatch_push_changes: ${{ inputs.push_changes == true }}
+    secrets: inherit
+
+  stage-1-rtl-sim:
+    name: "1. RTL_sim"
+    needs: [stage-0-ai-trials]
+    if: needs.stage-0-ai-trials.outputs.run_pipeline == 'true'
+    uses: ./.github/workflows/_stage-1-rtl-sim.yml
+    with:
+      project_id: ${{ needs.stage-0-ai-trials.outputs.project_id }}
+      project_dir: ${{ needs.stage-0-ai-trials.outputs.project_dir }}
+      branch: ${{ needs.stage-0-ai-trials.outputs.branch }}
+      eda_image: ${{ needs.stage-0-ai-trials.outputs.eda_image }}
+      platform_ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'main' }}
+    secrets: inherit
+
+  stage-2-mapping:
+    name: "2. Mapping"
+    needs: [stage-0-ai-trials, stage-1-rtl-sim]
+    if: needs.stage-0-ai-trials.outputs.run_pipeline == 'true' && needs.stage-1-rtl-sim.result == 'success'
+    uses: ./.github/workflows/_stage-2-mapping.yml
+    with:
+      project_id: ${{ needs.stage-0-ai-trials.outputs.project_id }}
+      project_dir: ${{ needs.stage-0-ai-trials.outputs.project_dir }}
+      branch: ${{ needs.stage-0-ai-trials.outputs.branch }}
+      eda_image: ${{ needs.stage-0-ai-trials.outputs.eda_image }}
+      platform_ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'main' }}
+    secrets: inherit
+
+  stage-3-pnr:
+    name: "3. PnR"
+    needs: [stage-0-ai-trials, stage-2-mapping]
+    if: needs.stage-0-ai-trials.outputs.run_pipeline == 'true' && needs.stage-2-mapping.result == 'success'
+    uses: ./.github/workflows/_stage-3-pnr.yml
+    with:
+      project_id: ${{ needs.stage-0-ai-trials.outputs.project_id }}
+      project_dir: ${{ needs.stage-0-ai-trials.outputs.project_dir }}
+      branch: ${{ needs.stage-0-ai-trials.outputs.branch }}
+      eda_image: ${{ needs.stage-0-ai-trials.outputs.eda_image }}
+      platform_ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'main' }}
+    secrets: inherit
+
+  stage-4-gdsii:
+    name: "4. GDSII"
+    needs: [stage-0-ai-trials, stage-3-pnr]
+    if: needs.stage-0-ai-trials.outputs.run_pipeline == 'true' && needs.stage-3-pnr.result == 'success'
+    uses: ./.github/workflows/_stage-4-gdsii.yml
+    with:
+      project_id: ${{ needs.stage-0-ai-trials.outputs.project_id }}
+      project_dir: ${{ needs.stage-0-ai-trials.outputs.project_dir }}
+      branch: ${{ needs.stage-0-ai-trials.outputs.branch }}
+      eda_image: ${{ needs.stage-0-ai-trials.outputs.eda_image }}
+      platform_ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'main' }}
+    secrets: inherit
+
+  stage-5-verification:
+    name: "5. Verification"
+    needs: [stage-0-ai-trials, stage-1-rtl-sim, stage-2-mapping, stage-3-pnr, stage-4-gdsii]
+    if: always() && needs.stage-0-ai-trials.outputs.run_pipeline == 'true'
+    uses: ./.github/workflows/_stage-5-verification.yml
+    with:
+      project_id: ${{ needs.stage-0-ai-trials.outputs.project_id }}
+      project_dir: ${{ needs.stage-0-ai-trials.outputs.project_dir }}
+      branch: ${{ needs.stage-0-ai-trials.outputs.branch }}
+      eda_image: ${{ needs.stage-0-ai-trials.outputs.eda_image }}
+      platform_ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'main' }}
+      job_id: ${{ needs.stage-0-ai-trials.outputs.job_id }}
+      agy_rc: ${{ needs.stage-0-ai-trials.outputs.agy_rc }}
+      harness_label: ${{ needs.stage-0-ai-trials.outputs.harness_label }}
+      entitlement_mode: ${{ needs.stage-0-ai-trials.outputs.entitlement_mode }}
+      is_pr_comment: ${{ needs.stage-0-ai-trials.outputs.is_pr_comment }}
+      issue_number: ${{ needs.stage-0-ai-trials.outputs.issue_number }}
+      should_push: ${{ needs.stage-0-ai-trials.outputs.should_push }}
+      stage1_result: ${{ needs.stage-1-rtl-sim.result }}
+      stage2_result: ${{ needs.stage-2-mapping.result }}
+      stage3_result: ${{ needs.stage-3-pnr.result }}
+      stage4_result: ${{ needs.stage-4-gdsii.result }}
+    secrets: inherit

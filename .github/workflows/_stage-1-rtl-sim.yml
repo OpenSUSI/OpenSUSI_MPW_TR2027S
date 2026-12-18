@@ -1,0 +1,96 @@
+# ==============================================================================
+# Stage 1: RTL Check & Simulation (Pre-Validate + iverilog RTL Functional Sim)
+# Reusable workflow called by 01-design-agent.yml
+#
+# First deterministic, non-AI stage after Stage 0 (AI_trials).
+# Validates design.yaml / pin_order.cfg schema and verifies RTL behavior.
+# ==============================================================================
+name: "Stage 1: RTL_sim"
+
+on:
+  workflow_call:
+    inputs:
+      project_id:
+        type: string
+        required: true
+      project_dir:
+        type: string
+        required: true
+      branch:
+        type: string
+        required: true
+      eda_image:
+        type: string
+        required: true
+      platform_ref:
+        type: string
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+  packages: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rtl-sim:
+    name: "Pre-Validate & RTL Sim"
+    runs-on: ${{ vars.EDA_RUNNER || 'ubuntu-24.04' }}
+    steps:
+      - name: Checkout Design Branch (with TR-1um PDK submodule)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          submodules: recursive
+
+      - name: Sync Immutable Platform Scripts from Main
+        env:
+          PLATFORM_REF: ${{ inputs.platform_ref }}
+        run: |
+          set -euo pipefail
+          git fetch origin "${PLATFORM_REF}" --depth=1
+          git checkout "origin/${PLATFORM_REF}" -- platform/flow platform/scripts tools/
+
+      - name: Pull Pinned EDA Container Image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GCP_REGION: ${{ vars.GCP_REGION || 'asia-northeast1' }}
+          EDA_IMAGE: ${{ inputs.eda_image }}
+        run: |
+          set -euo pipefail
+          if docker image inspect "${EDA_IMAGE}" >/dev/null 2>&1; then
+            echo "Using pre-baked local EDA container image: ${EDA_IMAGE}"
+          else
+            if [[ "${EDA_IMAGE}" == *pkg.dev/* ]]; then
+              gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+            elif [[ "${EDA_IMAGE}" == ghcr.io/* ]]; then
+              echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin || true
+            fi
+            docker pull "${EDA_IMAGE}"
+          fi
+
+      - name: Run Stage 1 (Pre-Validate & iverilog RTL Simulation)
+        env:
+          EDA_IMAGE: ${{ inputs.eda_image }}
+          PROJECT_DIR: ${{ inputs.project_dir }}
+          PROJECT_ID: ${{ inputs.project_id }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --network=none \
+            -v "${PWD}:/work" \
+            -w /work \
+            "${EDA_IMAGE}" \
+            bash platform/flow/rtl_sim.sh --project "${PROJECT_DIR}"
+          sudo chown -R "$(id -u):$(id -g)" "output/${PROJECT_ID}" 2>/dev/null || true
+
+      - name: Upload Stage 1 Artifact (RTL Simulation Log)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-rtl-sim-${{ inputs.project_id }}-${{ github.run_number }}
+          path: output/${{ inputs.project_id }}/logs/rtl_sim.log
+          if-no-files-found: ignore

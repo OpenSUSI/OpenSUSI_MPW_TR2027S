@@ -1,0 +1,15 @@
+# ==============================================================================
+# MPW Shuttle Slot Allocation Map — OpenSUSI_MPW_TR2027 (8x8 Reticle = 64 Tiles)
+# Tile 0 (col=0, row=0) is reserved for system TEG (IP62_wladek60.gds).
+# Tiles 1..63 are assigned sequentially by submission_sequence; unallocated tiles
+# are automatically populated with GDSII_FILL.gds during shuttle assembly.
+# ==============================================================================
+schema_version: 1
+
+slots:
+  - submission_sequence: 1
+    project_id: "poc_alu4"
+    status: "merged"
+  - submission_sequence: 2
+    project_id: "spi_tx4"
+    status: "merged"

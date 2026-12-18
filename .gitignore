@@ -1,0 +1,22 @@
+# Build & sign-off working outputs (never committed to Git)
+output/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Heavy EDA binaries & simulation dumps (stored in GCS, referenced via submission.json)
+*.gds
+*.gds.gz
+*.oas
+*.def
+*.vvp
+*.vcd
+*.fst
+*.lyrdb
+*.lvsdb
+*.extracted
+*.tar.gz
+
+# Whitelist platform PDK stdcell & official shuttle TEG/FILL/logo GDS files
+!platform/pdk/profiles/**/*.gds
+!platform/shuttle/**/*.gds
