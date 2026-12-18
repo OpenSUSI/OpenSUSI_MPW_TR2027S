@@ -1,6 +1,6 @@
 # ==============================================================================
 # 01-design-agent.yml — AI_trials (Stage 0) + Clean-Room ASIC Flow (Stage 1..5)
-# OpenSUSI/OpenSUSI_MPW_TR2027
+# OpenSUSI/OpenSUSI_MPW_TR2027S
 #
 # Separates AI design exploration from deterministic, non-AI re-verification:
 #   Stage 0: AI_trials     (_stage-0-ai-trials.yml)    — AI agent design loop

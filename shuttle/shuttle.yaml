@@ -1,13 +1,13 @@
 # ==============================================================================
-# OpenSUSI MPW Shuttle Manifest — OpenSUSI_MPW_TR2027 (Production)
+# OpenSUSI MPW Shuttle Manifest — OpenSUSI_MPW_TR2027S (Production)
 # Reticle layout, TEG/FILL, corner logos, and XY marks follow OpenSUSI_MPW_TR2026
 # ==============================================================================
 schema_version: 1
 
 shuttle:
-  id: "tr1um-mpw-2027"
-  name: "OpenSUSI TR-1um MPW 2027 Shuttle"
-  repository: "OpenSUSI/OpenSUSI_MPW_TR2027"
+  id: "tr1um-mpw-2027s"
+  name: "OpenSUSI TR-1um MPW 2027S Shuttle"
+  repository: "OpenSUSI/OpenSUSI_MPW_TR2027S"
   status: "production"
   # dry_run: false -> production behavior: PR gate and shuttle assembly both error
   #                   once all user tiles are full (resubmission of existing order_id allowed).
